@@ -1,0 +1,5 @@
+aiofiles
+aiohttp
+keyring
+pyside6
+qasync

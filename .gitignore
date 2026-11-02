@@ -1,0 +1,4 @@
+.zed
+.venv
+__pycache__
+test*
