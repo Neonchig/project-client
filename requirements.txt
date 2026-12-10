@@ -1,5 +1,4 @@
-aiofiles
-aiohttp
 keyring
 pyside6
-qasync
+httpx
+httpx-ws

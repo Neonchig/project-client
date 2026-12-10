@@ -8,7 +8,7 @@ import keyring
 import os
 from modules.config import read_config
 from modules.interface import LoginApp, MainApp
-from modules.requests import Authentication
+from modules.api_requests import Authentication
 from modules.websocket import WebsocketClient
 from websockets.exceptions import InvalidStatus
 
