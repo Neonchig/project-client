@@ -1,123 +1,72 @@
-import asyncio
-import sys
-from getpass import getpass
-from pathlib import Path
-
-import aiohttp
-import keyring
+import argparse
+import logging
 import os
-from modules.config import read_config
-from modules.interface import LoginApp, MainApp
-from modules.api_requests import Authentication
-from modules.websocket import WebsocketClient
-from websockets.exceptions import InvalidStatus
+import sys
+import tempfile
 
 
-async def join_socket(iteration: int, config: dict, ui_to_back: asyncio.Queue, back_to_ui: asyncio.Queue, headers: dict[str, str] | None = None):
-	if not(headers): headers = {}
-	try:
-		match iteration:
-			case 0:
-				pass
+from PySide6 import QtCore, QtWidgets
 
-			case 1:
-				async with aiohttp.ClientSession() as session:
-					username = config.get('username', '').lower()
-					refresh_token = config.get('refresh')
+from modules.config import read_config, write_config
+from modules.interface import MainWindow
 
-					url = \
-					f"{'https' if config.get('ssl') else 'http'}" + "://" + \
-					str(config.get('server', 'localhost')) + ":" + \
-					str(config.get('api-port', '8080'))
+logging.basicConfig(
+		level=logging.DEBUG,
+   		format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    	datefmt="%H:%M:%S",
+		stream = sys.stdout
+	)
 
-					updated = await Authentication(session, url).refresh(username, refresh_token)
+logger = logging.getLogger(__name__)
 
-				if updated.get('status') != 200:
-					print(updated)
-					print(refresh_token)
-					return {'run_flag': True}
-
-				headers['Authorization'] = f"Bearer {updated.get('bearer')}"
-
-			case _:
-				async with aiohttp.ClientSession() as session:
-					await asyncio.to_thread(LoginApp(ui_to_back, back_to_ui).run)
-					creds = await ui_to_back.get()
-					username = creds.get('username', '')
-					password = creds.get('password', '')
-					await back_to_ui.put(creds)
-
-					url = \
-					f"{'https' if config.get('ssl') else 'http'}" + "://" +\
-					str(config.get('server', 'localhost')) + ":" +\
-					str(config.get('api-port', '8080'))
-
-					updated = await Authentication(session, url).login(username, password)
-
-					if updated.get('status') != 200:
-						await back_to_ui.put({'type': 'int_test', 'data': updated})
-						return {'run_flag': True}
-
-					await back_to_ui.put({'type': 'int_test', 'data': 'Authorization done.'})
-					headers['Authorization'] = f"Bearer {updated.get('bearer')}"
-
-		ws_url = \
-		f"{'wss' if config.get('ssl') else 'ws'}" + "://" + \
-		str(config.get('server', 'localhost')) + ":" + \
-		str(config.get('ws-port', '9801'))
-
-		async with WebsocketClient(ws_url, headers) as session:
-			tasks = [
-				asyncio.create_task(session.sender(ui_to_back)),
-				asyncio.create_task(session.reader(back_to_ui))
-			]
-
-			done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-
-			for t in pending:
-				t.cancel()
-			for t in done:
-				t.result()
-
-			return {'status': 500, 'detail': 'Internal server error', 'run_flag': False}
-
-	except EOFError:
-		return {'status': 1000, 'detail': 'Closed by user', "run_flag": False}
-	except InvalidStatus as e:
-		return {'status': e.response.status_code, 'detail': e.response.body, "run_flag": True}
-
-
-async def main(inp: asyncio.Queue, out: asyncio.Queue):
-	# Важные переменные
-	run_flag = True
-	iteration = 0
-	main_path = Path(os.path.abspath(__file__) + "/../config.json").resolve()
-
-	# Работа с конфигом
-	config = await read_config(main_path)
-	username = config.get('username', '').lower()
-	config['bearer'] = keyring.get_password('Messenger-JWT', username)
-	config['refresh'] = keyring.get_password('Messenger-Refresh', username)
-
-	# Основной запуск
-	while run_flag:
-
-		response = await join_socket(
-			iteration = iteration,
-			headers = {'Authorization': f'Bearer {config.get("bearer", "")}'},
-			config = config,
-			ui_to_back = inp, back_to_ui = out
-		)
-
-		run_flag = response.get('run_flag', run_flag)
-		iteration += 1
 
 if __name__ == '__main__':
-	# Объясвление переменных
-	ui_to_back = asyncio.Queue()
-	back_to_ui = asyncio.Queue()
-	tasks = set()
-	loop = asyncio.new_event_loop()
 
-	asyncio.run(back_to_ui.put({'type': 'int_test', 'data': 'Init complete'}))
-	asyncio.run(main(ui_to_back, back_to_ui))
+	# Парсинг аргументов
+	parser = argparse.ArgumentParser()
+
+	parser.add_argument("-d", "--debug", dest = "debug", help = "Режим отладки", action = "store_true")
+	parser.add_argument("--api-port", dest = "a_p", help = "Порт API на сервере. Переопределяет конфигурацию")
+	parser.add_argument("--ws-port", dest = "w_p", help = "Порт WebSocket на сервере. Переопределяет конфигурацию")
+	parser.add_argument("--base-host", dest = "host", help = "IP-адрес сервера. Переопределяет конфигурацию")
+	parser.add_argument("--ssl", dest = "ssl", help = "Есть ли у сервера SSL-сертификат? Переопределяет конфигурацию")
+	args = parser.parse_known_args()[0]
+
+	config = read_config()
+
+	app = QtWidgets.QApplication()
+
+	if args.debug:
+		app.setStyleSheet("QWidget { border: 1px solid red; font-size: 16px }")
+		logger.setLevel(logging.DEBUG)
+
+	tmp_conf_path = tempfile.mkstemp(prefix = "prj-mes", suffix = ".json")[1]
+
+	if not(args.a_p is None):
+		config["api-port"] = args.a_p
+
+	if not(args.w_p is None):
+		config["ws-port"] = args.w_p
+
+	if not(args.host is None):
+		config["base-host"] = args.host
+
+	if not(args.ssl is None):
+		config["ssl"] = args.ssl
+
+	write_config(config, tmp_conf_path)
+
+	widget = MainWindow(tmp_conf_path)
+	widget.resize(app.primaryScreen().size())
+	widget.show()
+	logger.info("App started")
+
+	code = app.exec()
+
+	os.remove(tmp_conf_path)
+
+	sys.exit(code)
+
+@QtCore.Slot()
+def close_app(app: QtWidgets.QApplication):
+	app.quit()

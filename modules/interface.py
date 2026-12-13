@@ -1,73 +1,48 @@
 import datetime
 import json
 import logging
-import queue
 import sys
-import threading
 from functools import partial
+from pathlib import Path
 
-import httpx_ws
-from PySide6 import QtCore, QtGui, QtWidgets
-from PySide6.QtCore import QSize, QThread, Signal
+from PySide6 import QtCore, QtGui, QtSvgWidgets, QtWidgets
 
-from modules.api_requests import RequestThread
+from modules.config import read_config
+from modules.network import RequestThread, WsThread
+from modules.security import get_refresh_token, get_token
 
 
-class WsThread(QThread):
-	message = Signal(dict)
-
-	def __init__(self, url: str, headers: dict):
-		super().__init__()
-		self._url = url
-		self._stop = threading.Event()
-		self._headers = headers
-		self.delay = [3, 5, 10, 15, 25, 30]
-
-	def run(self):
-		iteration = 0
-		while not(self._stop.is_set()) and iteration <= len(self.delay) - 1:
-			try:
-				with httpx_ws.connect_ws(self._url, headers = self._headers) as ws:
-					iteration = 0
-					while not(self._stop.is_set()):
-						msg = ""
-						try:
-							msg = ws.receive_text(timeout = 1.0)
-							json_msg = json.loads(msg)
-							self.message.emit(json_msg)
-						except queue.Empty:
-							continue
-
-						except json.JSONDecodeError:
-							logger.warning(f"DecodeError with message {msg}")
-			except httpx_ws.WebSocketDisconnect:
-				logger.info("WS Disconnected")
-			except Exception as e:
-				logger.error(e)
-
-			self._stop.wait(self.delay[iteration])
-			iteration += 1
-
-	def stop(self):
-		self._stop.set()
-
-class MyWidget(QtWidgets.QWidget):
+class MainMenu(QtWidgets.QWidget):
+	login_needed = QtCore.Signal()
+	close_requested = QtCore.Signal()
 
 	# # #################
 	# # # Инициализация #
 	# # #################
 
-	def __init__(self, token: str):
+	def __init__(self, config_path: str | Path):
 		super().__init__()
 
 		# Зона переменных
+		self._conf = read_config()
 		self._hide_menu_threshold = 400
 		self._message_max_width = 320
-		self._token = token
-		self._threads = set()
+		self._username = self._conf.get("username", "")
+
+		if self._username == "":
+			logger.warning("Username not set in config.json.")
+
+		self._authorization = get_token(self._username)
+		self._refresh = get_refresh_token(self._username)
+
+		self._threads: set[RequestThread | WsThread] = set()
 		self._cur_id = -1
-		self.max_index = 0
-		self.username = "neoniche"
+		self._max_index = 0
+		self._base_host = self._conf.get("base-host")
+		self._ws_port = self._conf.get("ws-port")
+		self._api_port = self._conf.get("api-port")
+		self._ws_protocol = "wss" if self._conf.get("ssl") else "ws"
+		self._api_protocol = "https" if self._conf.get("ssl") else "http"
 
 		# Зона определения основного лейаута
 		self.main_layout = QtWidgets.QHBoxLayout(self)
@@ -121,8 +96,11 @@ class MyWidget(QtWidgets.QWidget):
 
 		self.message_scroll_area.setWidget(self.content_container)
 
-		self._ws = WsThread("ws://192.168.1.143:9801", {"Authorization": f"Bearer {self._token}"})
+		self._ws = WsThread()
 		self._ws.message.connect(self.on_ws_message)
+		self._ws.error.connect(self.process_ws_error)
+		self._threads.add(self._ws)
+		self._ws.finished.connect(self._on_thread_finished)
 		self._ws.start()
 
 
@@ -130,6 +108,12 @@ class MyWidget(QtWidgets.QWidget):
 		self.meta_panel.addWidget(self.message_scroll_area)
 
 		QtCore.QTimer.singleShot(1, self.update_chats_list)
+
+		btn = QtWidgets.QPushButton("Emit login_needed")
+		btn.clicked.connect(self.login_needed)
+		btn.setFixedHeight(80)
+		btn.setSizePolicy(QtWidgets.QSizePolicy.Policy.Minimum, QtWidgets.QSizePolicy.Policy.Expanding)
+		self.select_panel.addWidget(btn)
 
 
 
@@ -153,24 +137,38 @@ class MyWidget(QtWidgets.QWidget):
 
 		self.update_hide_menu_threshold(screen.size().width())
 
-	def closeEvent(self, event: QtGui.QCloseEvent, /) -> None:
-		self._ws.stop()
-		self._ws.wait(3000)
-		super().closeEvent(event)
 
 	# # #########
 	# # # Слоты #
 	# # #########
 
 	@QtCore.Slot()
+	def process_ws_error(self, error: str):
+		match error:
+			case "auth invalid":
+				self._ws.stop()
+
+	@QtCore.Slot()
 	def on_button_clicked(self, widget: QtWidgets.QAbstractButton):
 		self.clear_layout(self.content_panel)
-		req = RequestThread("http://192.168.1.143:8080/get_messages", "GET", {"Authorization": f"Bearer {self._token}"}, params = {"chat_id": widget.property("chat_id"), "since": widget.property("last_message_id")})
+
+		req = RequestThread(
+			username = self._username,
+			endpoint = "/get_messages",
+			method = "GET",
+			params = {
+				"chat_id": widget.property("chat_id"),
+				"since": widget.property("last_message_id")
+			}
+		)
+
 		logger.info(widget.property("chat_id"))
 		self._threads.add(req)
 		self.last_message_id = widget.property("last_message_id")
 		req.response.connect(self.process_response)
-		req.finished.connect(lambda r=req: self._threads.discard(r))
+		req.finished.connect(self._on_thread_finished)
+		self._threads.add(req)
+		req.login_needed.connect(self.login_needed)
 		req.start()
 
 	@QtCore.Slot()
@@ -180,25 +178,20 @@ class MyWidget(QtWidgets.QWidget):
 	@QtCore.Slot()
 	def create_chat_buttons(self, data: object, status: int):
 
-		if status != 200:
-			logger.error("Error while getting groups")
+		if status == 401:
+			logger.error("401 Unauthorized")
+			self.login_needed.emit()
+			return
+
 
 		if not(isinstance(data, dict)):
 			logger.error("Invalid groups recieved")
-			logger.info(data)
-			logger.info(type(data))
-			# TODO: Добавить автоматический запрос нового токена по refresh
-			app.quit()
-
-		if not isinstance(data, dict):
-			logger.error(f"An unexpected error occured. {data}")
-			sys.exit()
 
 		data_l: list = data.get('data', []) # type: ignore
 
 		for i in data_l:
 			if not(isinstance(i, dict)) or 'type' not in i:
-				logger.warning(f"Group {i} is invalid ({type(i)} instead of dict)")
+				logger.warning(f"Group {i} is invalid: ({type(i)} instead of dict)")
 				continue
 			button = QtWidgets.QPushButton(i.get("title", ""))
 			button.setProperty("chat_id", str(i.get("pubid", "")))
@@ -207,16 +200,25 @@ class MyWidget(QtWidgets.QWidget):
 			button.setFixedHeight(80)
 			button.setSizePolicy(QtWidgets.QSizePolicy.Policy.Minimum, QtWidgets.QSizePolicy.Policy.Expanding)
 			self.select_panel.addWidget(button)
+
 		self.select_panel.addStretch()
 
 	@QtCore.Slot()
-	def update_current_chat(self, obj: object, status: int):
+	def update_current_chat(self, obj: object):
 		logger.info(obj)
+
+	@QtCore.Slot()
+	def _on_thread_finished(self):
+		try:
+			t = self.sender()
+			t.deleteLater()
+			self._threads.discard(t)
+		except AttributeError:
+			pass
 
 	# # #####################
 	# # # Кастомные функции #
 	# # #####################
-
 
 	def clear_layout(self, layout: QtWidgets.QLayout):
 		while layout.count():
@@ -229,10 +231,17 @@ class MyWidget(QtWidgets.QWidget):
 
 
 	def update_chats_list(self):
-		req = RequestThread("http://192.168.1.143:8080/get_chats", "GET", {"Authorization": f"Bearer {self._token}"})
+		req = RequestThread(
+			username = self._username,
+			endpoint = "/get_chats",
+			method = "GET"
+		)
+
 		self._threads.add(req)
 		req.response.connect(self.create_chat_buttons)
-		req.finished.connect(lambda r=req: self._threads.discard(r))
+		req.login_needed.connect(self.login_needed)
+		self._threads.add(req)
+		req.finished.connect(self._on_thread_finished)
 		req.start()
 
 
@@ -246,17 +255,13 @@ class MyWidget(QtWidgets.QWidget):
 		if data is None:
 			return
 
-		for i in range(len(data)): # Предполагается струкура {'data': {'%chat_id%': [{%MESSAGE%}, {%MESSAE%}, {%MESSAGE%}, ...]}}, если ничего не поломается она приходит всегда
+		for i in range(len(data)): # Предполагается струкура {'data': {'%chat_id%': [{%MESSAGE%}, {%MESSAE%}, ...]}}, если ничего не поломается она приходит всегда
 
 			msg = Message(
 						body = (data[i]).get("body"),
 						sender = (data[i]).get("sender"),
 						sent_at = (data[i]).get("created_at")
 					)
-
-			print("msg:", msg.sizeHint(), msg.size())
-			print("max width:", msg.maximumWidth())
-			print("container:", self.content_container.width())
 
 			in_chat_id = data[i].get("in_chat_id")
 
@@ -284,6 +289,122 @@ class MyWidget(QtWidgets.QWidget):
 		self._hide_menu_threshold = round(width * 0.5)
 		logger.debug(f"Updated hide_menu_threshold. New value: {round(width * 0.5)}")
 
+
+
+class LoginWidget(QtWidgets.QWidget):
+
+	logged_in = QtCore.Signal()
+
+	def __init__(self, config_path: str | Path, *args, **kwargs):
+		n = 2 # скейлинг логотипа
+		super().__init__(*args, **kwargs)
+
+		self._threads: set[RequestThread | WsThread] = set()
+		self._conf = read_config()
+
+		main_layout = QtWidgets.QHBoxLayout(self)
+
+		form_container = QtWidgets.QWidget()
+		form_layout = QtWidgets.QVBoxLayout(form_container)
+
+		self.login_input = QtWidgets.QLineEdit(placeholderText = "Введите логин", text = self._conf.get("username", ""))
+
+		self.password_input = QtWidgets.QLineEdit(placeholderText = "Введите пароль")
+		self.password_input.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
+
+		checkbox_container = QtWidgets.QWidget()
+		checkbox_layout = QtWidgets.QHBoxLayout(checkbox_container)
+
+		logo_container = QtWidgets.QWidget()
+		logo_layout = QtWidgets.QHBoxLayout(logo_container)
+
+		logo = QtSvgWidgets.QSvgWidget("logo-test.svg")
+		logo.setMinimumSize(184 * n, 64 * n)
+		logo.setFixedSize(184 * n, 64 * n)
+
+		logo_layout.addWidget(logo, alignment = QtCore.Qt.AlignmentFlag.AlignCenter)
+
+		see_password_checkbox = QtWidgets.QCheckBox()
+		see_password_checkbox.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Minimum)
+		see_password_checkbox.setStyleSheet("""
+		    QCheckBox::indicator {
+		        width: 28px;
+		        height: 28px;
+		        border: 2px solid #4a90e2;
+		        border-radius: 6px;
+		        background-color: #ffffff;
+		    }
+		    QCheckBox::indicator:checked {
+		        background-color: #4a90e2;
+		    }
+		""")
+		see_password_checkbox.checkStateChanged.connect(self.change_password_state)
+
+		checkbox_info = QtWidgets.QLabel(checkbox_container, text = "Показывать вводимый пароль")
+
+		checkbox_layout.addWidget(see_password_checkbox, 1)
+		checkbox_layout.addWidget(checkbox_info, 19)
+
+		login_button = QtWidgets.QPushButton("Вход")
+		login_button.clicked.connect(self.send_login_request)
+
+		self.additional_info = QtWidgets.QLabel("")
+
+		form_layout.addWidget(logo_container)
+		form_layout.addStretch()
+		form_layout.addWidget(self.login_input)
+		form_layout.addWidget(self.password_input)
+		form_layout.addWidget(checkbox_container)
+		form_layout.addWidget(login_button)
+		form_layout.addWidget(self.additional_info, alignment = QtCore.Qt.AlignmentFlag.AlignCenter)
+		form_layout.addStretch()
+
+		main_layout.addWidget(QtWidgets.QWidget(), 3)
+		main_layout.addWidget(form_container, 4)
+		main_layout.addWidget(QtWidgets.QWidget(), 3)
+
+	@QtCore.Slot()
+	def _on_thread_finished(self):
+		t = self.sender()
+		t.deleteLater()
+		self._threads.discard(t)
+
+	# Обертка для остановки потоков
+	def finish_thread(self, thread: RequestThread | WsThread, threads: set):
+		thread.stop()
+		threads.discard(thread)
+
+
+	@QtCore.Slot()
+	def change_password_state(self, state: QtCore.Qt.CheckState):
+		match state:
+			case QtCore.Qt.CheckState.Checked:
+				self.password_input.setEchoMode(QtWidgets.QLineEdit.EchoMode.Normal)
+			case QtCore.Qt.CheckState.Unchecked:
+				self.password_input.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
+
+
+	@QtCore.Slot()
+	def send_login_request(self):
+		self._username = self.login_input.text().lower()
+		password = self.password_input.text()
+		req = RequestThread(self._username, "/login", "POST", body = {"username": self._username, "password": password})
+		req.response.connect(self.process_response)
+		req.error.connect(lambda e: logger.error(e))
+		req.finished.connect(self._on_thread_finished)
+		req.logged_in.connect(self.logged_in)
+		self._threads.add(req)
+		req.start()
+
+	@QtCore.Slot()
+	def process_response(self, data: object, status: int):
+		logger.info(f"login info - {status}: {data}")
+		if status == 401:
+			logger.warning("incorrect login or password")
+			self.additional_info.setText("Неверный логин или пароль.\nПроверьте поля и повторите попытку.")
+			self.password_input.setText("")
+		else:
+			logger.error(f"Unexpected status: {status}")
 
 
 class Message(QtWidgets.QWidget):
@@ -323,9 +444,56 @@ class Message(QtWidgets.QWidget):
 
 
 
+class MainWindow(QtWidgets.QStackedWidget):
+
+	close_requested = QtCore.Signal()
+
+	def __init__(self, config_path: str | Path):
+
+		super().__init__()
+		self._conf_path = config_path
+
+		self.login_widget = LoginWidget(config_path)
+
+		self.main_widget = MainMenu(config_path)
+		self.main_widget.login_needed.connect(self.show_login_widget)
+		self.login_widget.logged_in.connect(self.show_main_widget)
+
+		self.addWidget(self.main_widget)
+		self.addWidget(self.login_widget)
+
+	# Обертка для остановки потоков
+	def finish_threads(self, threads: set):
+		for th in list(threads):
+			try:
+				th.stop()
+				threads.discard(th)
+			except AttributeError:
+				pass
+
+
+	@QtCore.Slot()
+	def show_login_widget(self):
+		self.finish_threads(self.main_widget._threads)
+		self.setCurrentWidget(self.login_widget)
+		self.main_widget.deleteLater()
+
+	@QtCore.Slot()
+	def show_main_widget(self):
+		self.main_widget = MainMenu(self._conf_path)
+		self.addWidget(self.main_widget)
+		self.setCurrentWidget(self.main_widget)
+
+	def closeEvent(self, event: QtGui.QCloseEvent, /) -> None:
+		self.finish_threads(self.main_widget._threads)
+		self.finish_threads(self.main_widget._threads)
+		return super().closeEvent(event)
+
+
+
 logging.basicConfig(
 		level=logging.DEBUG,
-   	format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+   		format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     	datefmt="%H:%M:%S",
 		stream = sys.stdout
 	)
@@ -335,11 +503,19 @@ logger = logging.getLogger(__name__)
 if __name__ == '__main__':
 
 	app = QtWidgets.QApplication()
-	# app.setStyleSheet("QWidget { border: 1px solid red; font-size: 16px }")
+	app.setStyleSheet("""
+		# QWidget {
+		# 	border: 1px solid red;
+		# 	font-size: 16px
+		# }
+		QLineEdit {
+			border: 1px solid gray;
+			border-radius: 6px;
+		}
+		""")
 
-	widget = MyWidget(sys.argv[1])
-	widget.resize(app.primaryScreen().size())
-	widget.show()
-	logger.info("App started")
+	main_window = MainWindow("./config.json")
+
+	main_window.show()
 
 	sys.exit(app.exec())

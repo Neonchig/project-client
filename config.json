@@ -1,1 +1,1 @@
-{"server": "192.168.1.143", "ws-port": 9801, "api-port": 8080, "username": "Neonchig", "ssl": false}
+{"base-host": "192.168.1.143", "ws-port": 9801, "api-port": 7806, "username": "neonchig", "ssl": false}
