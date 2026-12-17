@@ -26,13 +26,15 @@ if __name__ == '__main__':
 	parser = argparse.ArgumentParser()
 
 	parser.add_argument("-d", "--debug", dest = "debug", help = "Режим отладки", action = "store_true")
+	parser.add_argument("-p", "--path", dest = "path", help = "Путь к конфигурационному файлу", default = "./config.json")
 	parser.add_argument("--api-port", dest = "a_p", help = "Порт API на сервере. Переопределяет конфигурацию")
 	parser.add_argument("--ws-port", dest = "w_p", help = "Порт WebSocket на сервере. Переопределяет конфигурацию")
 	parser.add_argument("--base-host", dest = "host", help = "IP-адрес сервера. Переопределяет конфигурацию")
 	parser.add_argument("--ssl", dest = "ssl", help = "Есть ли у сервера SSL-сертификат? Переопределяет конфигурацию")
 	args = parser.parse_known_args()[0]
 
-	config = read_config()
+	conf_path = args.path
+	config = read_config(conf_path)
 
 	app = QtWidgets.QApplication()
 
@@ -54,7 +56,10 @@ if __name__ == '__main__':
 	if not(args.ssl is None):
 		config["ssl"] = args.ssl
 
+	config["debug"] = args.debug
+
 	write_config(config, tmp_conf_path)
+
 	os.environ["msg-cnf-path"] = tmp_conf_path
 
 	widget = MainWindow()

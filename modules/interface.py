@@ -8,7 +8,7 @@ import threading
 
 from PySide6 import QtCore, QtGui, QtSvgWidgets, QtWidgets
 
-from modules.config import read_config
+from modules.config import read_config, write_config
 from modules.network import RequestThread, WsThread
 from modules.security import get_refresh_token, get_token
 
@@ -130,11 +130,12 @@ class MainMenu(QtWidgets.QWidget):
 
 		QtCore.QTimer.singleShot(1, self.update_chats_list)
 
-		btn = QtWidgets.QPushButton("Emit login_needed")
-		btn.clicked.connect(self.login_needed)
-		btn.setFixedHeight(80)
-		btn.setSizePolicy(QtWidgets.QSizePolicy.Policy.Minimum, QtWidgets.QSizePolicy.Policy.Expanding)
-		self.select_panel.addWidget(btn)
+		if self._conf.get("debug", False):
+			btn = QtWidgets.QPushButton("Emit login_needed")
+			btn.clicked.connect(self.login_needed)
+			btn.setFixedHeight(80)
+			btn.setSizePolicy(QtWidgets.QSizePolicy.Policy.Minimum, QtWidgets.QSizePolicy.Policy.Expanding)
+			self.select_panel.addWidget(btn, alignment = QtCore.Qt.AlignmentFlag.AlignTop)
 
 
 
@@ -259,6 +260,35 @@ class MainMenu(QtWidgets.QWidget):
 			self.select_panel.addWidget(button)
 
 		self.select_panel.addStretch()
+
+		join_chat_container = QtWidgets.QWidget()
+		join_chat_layout = QtWidgets.QVBoxLayout(join_chat_container)
+
+		join_chat_hint = QtWidgets.QLabel("Вступить в чат")
+		self.join_chat_input = EnterHandleTextEdit()
+		self.join_chat_status = QtWidgets.QLabel("")
+
+		self.join_chat_input.enter.connect(self.send_join_chat_request)
+
+		join_chat_layout.addWidget(join_chat_hint)
+		join_chat_layout.addWidget(self.join_chat_input)
+		join_chat_layout.addWidget(self.join_chat_status)
+
+		self.select_panel.addWidget(join_chat_container)
+
+	@QtCore.Slot()
+	def send_join_chat_request(self):
+		chat_id = self.join_chat_input.text().lower()
+		req = RequestThread(self._username, "/join", "POST", body = {"chat_id": chat_id})
+		req.response.connect(self.process_chat_join_response)
+		req.run()
+
+	@QtCore.Slot()
+	def process_chat_join_response(self, data: object, status: int): # по хорошему бы сразу кнопку закинуть, но пока нет
+		if status == 404:
+			self.join_chat_status.setText("Чат с этим id не найден")
+		else:
+			logger.warning(f"got error while joining chat: {status}")
 
 	@QtCore.Slot()
 	def _on_thread_finished(self):
@@ -450,6 +480,12 @@ class LoginWidget(QtWidgets.QWidget):
 		req.start()
 
 	@QtCore.Slot()
+	def log_in(self):
+		self._conf["username"] = self.login_input.text().lower()
+		write_config(self._conf, mode = "PERSIST")
+		self.logged_in.emit()
+
+	@QtCore.Slot()
 	def process_response(self, data: object, status: int):
 		logger.info(f"login info - {status}: {data}")
 		if status == 401:
@@ -495,6 +531,19 @@ class Message(QtWidgets.QWidget):
 		self.main.addWidget(self.message)
 		self.main.addWidget(sent_at_info)
 
+
+class EnterHandleTextEdit(QtWidgets.QLineEdit):
+	enter = QtCore.Signal()
+
+	def __init__(self, *args, **kwargs):
+		super().__init__(*args, **kwargs)
+
+	def keyPressEvent(self, e: QtGui.QKeyEvent, /) -> None:
+		if e.key() in (QtGui.Qt.Key.Key_Return, QtGui.Qt.Key.Key_Enter):
+			self.enter.emit()
+			e.ignore()
+		else:
+			super().keyPressEvent(e)
 
 
 class MainWindow(QtWidgets.QStackedWidget):

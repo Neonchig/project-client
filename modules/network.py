@@ -1,6 +1,5 @@
 import json
 import logging
-import os
 import queue
 import sys
 import threading
@@ -25,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 class RequestThread(QThread):
 	response = Signal(object, int)
-	error = Signal(str)
+	error = Signal(int)
 	login_needed = Signal()
 	logged_in = Signal()
 
@@ -125,8 +124,12 @@ class RequestThread(QThread):
 						break
 
 				except httpx.HTTPStatusError as e:
-					logger.info(f" status error: {e.response.status_code}")
-					sleep(i)
+					match e.response.status_code:
+						case 404:
+							self.error.emit(404)
+							return
+						case _:
+							logger.info(f" status error: {e.response.status_code}")
 					continue
 
 				except httpx.HTTPError as e:
@@ -234,7 +237,7 @@ class WsThread(QThread):
 	def run(self):
 		iteration = 0
 		if self._auth == "Bearer ":
-			self.error.emit("auth invalid")
+			self.error.emit(422)
 			return
 		while not(self._stop.is_set()) and iteration <= len(self.delay) - 1:
 			try:
