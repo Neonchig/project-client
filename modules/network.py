@@ -257,6 +257,8 @@ class WsThread(QThread):
 				logger.info("WS Disconnected")
 			except httpx.LocalProtocolError:
 				self.error.emit("auth invalid")
+			except httpx_ws.WebSocketUpgradeError:
+				self.error.emit("auth invalid")
 
 			self._stop.wait(self.delay[iteration])
 			iteration += 1

@@ -4,6 +4,7 @@ import logging
 import sys
 from functools import partial
 from pathlib import Path
+import threading
 
 from PySide6 import QtCore, QtGui, QtSvgWidgets, QtWidgets
 
@@ -20,9 +21,8 @@ class MainMenu(QtWidgets.QWidget):
 	# # # Инициализация #
 	# # #################
 
-	def __init__(self, config_path: str | Path):
+	def __init__(self):
 		super().__init__()
-
 		# Зона переменных
 		self._conf = read_config()
 		self._hide_menu_threshold = 400
@@ -36,8 +36,8 @@ class MainMenu(QtWidgets.QWidget):
 		self._refresh = get_refresh_token(self._username)
 
 		self._threads: set[RequestThread | WsThread] = set()
-		self._cur_id = -1
-		self._max_index = 0
+		self._chat_id = ""
+		self._max_index = -1
 		self._base_host = self._conf.get("base-host")
 		self._ws_port = self._conf.get("ws-port")
 		self._api_port = self._conf.get("api-port")
@@ -74,11 +74,11 @@ class MainMenu(QtWidgets.QWidget):
 		self.main_layout.addWidget(self.meta_container, 7)
 
 		# Зона определения основный частей приложения
-		info_panel = QtWidgets.QLabel("TEST TEXT")
-		info_panel.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding)
-		info_panel.setMaximumHeight(50)
-		info_panel.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-		info_panel.setStyleSheet("background-color: #1E1E2E;")
+		self.info_panel = QtWidgets.QLabel("TEST TEXT")
+		self.info_panel.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding)
+		self.info_panel.setMaximumHeight(50)
+		self.info_panel.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+		self.info_panel.setStyleSheet("background-color: #1E1E2E;")
 
 
 		# Зона для прокрутки сообщений
@@ -94,6 +94,26 @@ class MainMenu(QtWidgets.QWidget):
 		self.content_panel = QtWidgets.QVBoxLayout(self.content_container)
 		self.content_panel.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop | QtCore.Qt.AlignmentFlag.AlignLeft)
 
+		self.send_message_container = QtWidgets.QWidget()
+		self.send_message_container.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Minimum)
+		self.send_message_container.setMaximumHeight(64)
+		self.send_message_panel = QtWidgets.QHBoxLayout(self.send_message_container)
+		self.send_message_panel.setContentsMargins(0, 0, 0, 0)
+
+		self.message = QtWidgets.QLineEdit(placeholderText = "Введите сообщение")
+		self.message.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Minimum)
+
+		send_btn = QtWidgets.QPushButton()
+		send_btn.setFixedSize(64, 64)
+		send_btn.clicked.connect(self.send_message)
+
+		send_btn_container = QtWidgets.QHBoxLayout(send_btn)
+		send_btn_svg = QtSvgWidgets.QSvgWidget("static/send-btn.svg")
+		send_btn_container.addWidget(send_btn_svg)
+
+		self.send_message_panel.addWidget(self.message)
+		self.send_message_panel.addWidget(send_btn, alignment = QtCore.Qt.AlignmentFlag.AlignRight)
+
 		self.message_scroll_area.setWidget(self.content_container)
 
 		self._ws = WsThread()
@@ -104,8 +124,9 @@ class MainMenu(QtWidgets.QWidget):
 		self._ws.start()
 
 
-		self.meta_panel.addWidget(info_panel)
+		self.meta_panel.addWidget(self.info_panel)
 		self.meta_panel.addWidget(self.message_scroll_area)
+		self.meta_panel.addWidget(self.send_message_container)
 
 		QtCore.QTimer.singleShot(1, self.update_chats_list)
 
@@ -143,6 +164,17 @@ class MainMenu(QtWidgets.QWidget):
 	# # #########
 
 	@QtCore.Slot()
+	def send_message(self):
+		msg = self.message.text()
+		if msg == "" or self._chat_id == "":
+			pass
+		else:
+			req = RequestThread(self._username, "/send", "POST", body = {"chat_id": self._chat_id, "message": msg.strip()})
+			req.error.connect(lambda data, status: logger.error(f"{status}: {data}"))
+			req.run()
+			self.message.setText("")
+
+	@QtCore.Slot()
 	def process_ws_error(self, error: str):
 		match error:
 			case "auth invalid":
@@ -150,30 +182,55 @@ class MainMenu(QtWidgets.QWidget):
 
 	@QtCore.Slot()
 	def on_button_clicked(self, widget: QtWidgets.QAbstractButton):
-		self.clear_layout(self.content_panel)
+		if widget.property("chat_id") != self._chat_id:
+			self.clear_layout(self.content_panel)
+			self._max_index = -1
 
-		req = RequestThread(
-			username = self._username,
-			endpoint = "/get_messages",
-			method = "GET",
-			params = {
-				"chat_id": widget.property("chat_id"),
-				"since": widget.property("last_message_id")
-			}
-		)
-
-		logger.info(widget.property("chat_id"))
-		self._threads.add(req)
-		self.last_message_id = widget.property("last_message_id")
-		req.response.connect(self.process_response)
-		req.finished.connect(self._on_thread_finished)
-		self._threads.add(req)
-		req.login_needed.connect(self.login_needed)
-		req.start()
+			req = RequestThread(
+				username = self._username,
+				endpoint = "/get_messages",
+				method = "GET",
+				params = {
+					"chat_id": widget.property("chat_id"),
+					"since": self._max_index
+				}
+			)
+			self._chat_id = widget.property("chat_id")
+			logger.info(widget.property("chat_id"))
+			self._threads.add(req)
+			self.info_panel.setText(widget.property("chat_name"))
+			req.response.connect(self.process_response)
+			req.finished.connect(self._on_thread_finished)
+			self._threads.add(req)
+			req.login_needed.connect(self.login_needed)
+			req.start()
 
 	@QtCore.Slot()
-	def on_ws_message(self, message: object, status: int):
-		logger.info(f"{status}: {message}")
+	def on_ws_message(self, message: dict):
+		if str(message.get("chat_id")) != self._chat_id:
+			pass # Оповещения?
+
+		else:
+
+			req = RequestThread(
+				username = self._username,
+				endpoint = "/get_messages",
+				method = "GET",
+				params = {
+					"chat_id": self._chat_id,
+					"since": self._max_index
+				}
+			)
+
+			self._threads.add(req)
+
+			req.response.connect(self.process_response)
+			req.finished.connect(self._on_thread_finished)
+			req.login_needed.connect(self.login_needed)
+
+			self._threads.add(req)
+			req.start()
+
 
 	@QtCore.Slot()
 	def create_chat_buttons(self, data: object, status: int):
@@ -195,17 +252,13 @@ class MainMenu(QtWidgets.QWidget):
 				continue
 			button = QtWidgets.QPushButton(i.get("title", ""))
 			button.setProperty("chat_id", str(i.get("pubid", "")))
-			button.setProperty("last_message_id", -1)
+			button.setProperty("chat_name", i.get("title", ""))
 			button.clicked.connect(partial(self.on_button_clicked, widget = button))
 			button.setFixedHeight(80)
 			button.setSizePolicy(QtWidgets.QSizePolicy.Policy.Minimum, QtWidgets.QSizePolicy.Policy.Expanding)
 			self.select_panel.addWidget(button)
 
 		self.select_panel.addStretch()
-
-	@QtCore.Slot()
-	def update_current_chat(self, obj: object):
-		logger.info(obj)
 
 	@QtCore.Slot()
 	def _on_thread_finished(self):
@@ -264,7 +317,7 @@ class MainMenu(QtWidgets.QWidget):
 					)
 
 			in_chat_id = data[i].get("in_chat_id")
-
+			self._max_index = max((data[i]).get("seq"), self._max_index)
 			self.content_panel.insertWidget(in_chat_id, msg)
 
 
@@ -295,7 +348,7 @@ class LoginWidget(QtWidgets.QWidget):
 
 	logged_in = QtCore.Signal()
 
-	def __init__(self, config_path: str | Path, *args, **kwargs):
+	def __init__(self, *args, **kwargs):
 		n = 2 # скейлинг логотипа
 		super().__init__(*args, **kwargs)
 
@@ -318,7 +371,7 @@ class LoginWidget(QtWidgets.QWidget):
 		logo_container = QtWidgets.QWidget()
 		logo_layout = QtWidgets.QHBoxLayout(logo_container)
 
-		logo = QtSvgWidgets.QSvgWidget("logo-test.svg")
+		logo = QtSvgWidgets.QSvgWidget("static/logo-test.svg")
 		logo.setMinimumSize(184 * n, 64 * n)
 		logo.setFixedSize(184 * n, 64 * n)
 
@@ -448,14 +501,13 @@ class MainWindow(QtWidgets.QStackedWidget):
 
 	close_requested = QtCore.Signal()
 
-	def __init__(self, config_path: str | Path):
+	def __init__(self):
 
 		super().__init__()
-		self._conf_path = config_path
 
-		self.login_widget = LoginWidget(config_path)
+		self.login_widget = LoginWidget()
 
-		self.main_widget = MainMenu(config_path)
+		self.main_widget = MainMenu()
 		self.main_widget.login_needed.connect(self.show_login_widget)
 		self.login_widget.logged_in.connect(self.show_main_widget)
 
@@ -480,7 +532,7 @@ class MainWindow(QtWidgets.QStackedWidget):
 
 	@QtCore.Slot()
 	def show_main_widget(self):
-		self.main_widget = MainMenu(self._conf_path)
+		self.main_widget = MainMenu()
 		self.addWidget(self.main_widget)
 		self.setCurrentWidget(self.main_widget)
 
@@ -514,7 +566,7 @@ if __name__ == '__main__':
 		}
 		""")
 
-	main_window = MainWindow("./config.json")
+	main_window = MainWindow()
 
 	main_window.show()
 

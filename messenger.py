@@ -55,8 +55,9 @@ if __name__ == '__main__':
 		config["ssl"] = args.ssl
 
 	write_config(config, tmp_conf_path)
+	os.environ["msg-cnf-path"] = tmp_conf_path
 
-	widget = MainWindow(tmp_conf_path)
+	widget = MainWindow()
 	widget.resize(app.primaryScreen().size())
 	widget.show()
 	logger.info("App started")

@@ -17,10 +17,13 @@ logger = logging.getLogger(__name__)
 
 def read_config() -> dict[str, Any]:
 
-	parser = argparse.ArgumentParser(add_help = False)
-	parser.add_argument("-p", "--path", dest = "path", default = "./config.json")
-	args = parser.parse_known_args()[0]
-	conf_path = args.path
+	conf_path = os.environ.get("msg-cnf-path")
+
+	if conf_path is None:
+		parser = argparse.ArgumentParser(add_help = False)
+		parser.add_argument("-p", "--path", dest = "path", default = "./config.json")
+		args = parser.parse_known_args()[0]
+		conf_path = args.path
 
 	if os.path.isfile(conf_path):
 		with open(conf_path) as file:
