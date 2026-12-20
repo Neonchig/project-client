@@ -1,3 +1,2 @@
-00:25:08 [WARNING] modules.interface: Username not set in config.json.
-00:25:08 [INFO] __main__: App started
-00:25:22 [WARNING] modules.interface: Username not set in config.json.
+00:50:03 [WARNING] modules.interface: Username not set in config.json.
+00:50:03 [ERROR] modules.network: Unable to connect to server. Please try again later

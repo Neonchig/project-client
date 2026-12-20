@@ -145,22 +145,28 @@ class RequestThread(QThread):
 				logger.info(f"{self._method} {self._url}: {response.status_code}")
 				data: dict = response.json()
 
-				if response.status_code == 401:
-					self.response.emit({}, 401)
-				elif response.status_code == 200:
-					refresh = data.get("refresh_token")
-					token = data.get("bearer")
-					if token is None or refresh is None:
+				match response.status_code:
+					case 401:
 						self.response.emit({}, 401)
 						return
 
-					set_refresh_token(self._username, refresh)
-					set_token(self._username, token)
-					self._conf["username"] = self._username
-					write_config(self._conf)
-					self.logged_in.emit()
-					logger.info("logged_in signal emitted")
-					return
+					case 200:
+						refresh = data.get("refresh_token")
+						token = data.get("bearer")
+						if token is None or refresh is None:
+							self.response.emit({}, 401)
+							return
+
+						set_refresh_token(self._username, refresh)
+						set_token(self._username, token)
+						self._conf["username"] = self._username
+						write_config(self._conf)
+						self.logged_in.emit()
+						logger.info("logged_in signal emitted")
+						return
+
+					case 404:
+						self.response.emit({}, 404)
 
 			elif not(self._stop.is_set()) and (self._auth == "Bearer "):
 				self.update_tokens()
